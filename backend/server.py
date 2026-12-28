@@ -1,4 +1,7 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, File, UploadFile, Form
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, File, UploadFile, Form, Header
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
@@ -14,7 +17,10 @@ from datetime import datetime
 import hashlib
 import secrets
 import base64
+import binascii
+import io
 import aiofiles
+from PIL import Image, ImageOps
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -34,6 +40,34 @@ app = FastAPI(title="GoWaste API", description="API untuk aplikasi pengelolaan s
 # Mount static files for uploads at /api/uploads (to match Kubernetes routing)
 app.mount("/api/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
+# Batas foto yang diunggah
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+MAX_PHOTO_PIXELS = 50_000_000
+MAX_PHOTO_SIDE = 1600
+ALLOWED_PHOTO_FORMATS = ("JPEG", "PNG", "WEBP")
+
+# Endpoint seed hanya aktif bila SEED_TOKEN diisi di .env
+SEED_TOKEN = os.environ.get("SEED_TOKEN")
+
+VALIDATION_MESSAGES = {
+    "email": "Format email tidak valid",
+    "password": "Password minimal 6 karakter",
+    "estimated_weight": "Berat harus lebih dari 0 dan maksimal 1000 kg",
+    "latitude": "Latitude harus di antara -90 dan 90",
+    "longitude": "Longitude harus di antara -180 dan 180",
+}
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request, exc: RequestValidationError):
+    """Aplikasi menampilkan `detail` sebagai teks, jadi kirim string, bukan daftar error"""
+    error = exc.errors()[0]
+    field = str(error["loc"][-1])
+    if error["type"] == "missing":
+        message = f"{field} wajib diisi"
+    else:
+        message = VALIDATION_MESSAGES.get(field, f"Data tidak valid: {field}")
+    return JSONResponse(status_code=422, content={"detail": message})
+
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
@@ -51,8 +85,8 @@ logger = logging.getLogger(__name__)
 
 # Auth Models
 class UserRegister(BaseModel):
-    email: str
-    password: str
+    email: EmailStr
+    password: str = Field(min_length=6)
     name: str
     phone: str
     role: str = "masyarakat"  # masyarakat or pembudidaya
@@ -79,13 +113,13 @@ class UserUpdate(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
 
 class UserLocationUpdate(BaseModel):
     address: str
-    latitude: float
-    longitude: float
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
 
 class UserProfileImageUpdate(BaseModel):
     image_base64: str
@@ -110,11 +144,11 @@ class ArticleResponse(BaseModel):
 # Transaction Models
 class TransactionCreate(BaseModel):
     waste_type: str  # sisa_makanan, sayur_buah, organik_lainnya
-    estimated_weight: float  # dalam kg
+    estimated_weight: float = Field(gt=0, le=1000)  # dalam kg
     description: Optional[str] = ""
     pickup_address: str
-    latitude: float
-    longitude: float
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
     photo_base64: Optional[str] = None  # Base64 encoded photo
 
 class TransactionUpdate(BaseModel):
@@ -425,29 +459,43 @@ async def get_article(article_id: str):
 
 # ==================== TRANSACTION ENDPOINTS ====================
 
+def normalize_photo(photo_bytes: bytes) -> bytes:
+    """Pastikan data benar-benar gambar, lalu encode ulang menjadi JPEG tanpa metadata"""
+    with Image.open(io.BytesIO(photo_bytes), formats=ALLOWED_PHOTO_FORMATS) as image:
+        if image.width * image.height > MAX_PHOTO_PIXELS:
+            raise ValueError("Dimensi foto terlalu besar")
+        photo = ImageOps.exif_transpose(image).convert("RGB")
+    photo.thumbnail((MAX_PHOTO_SIDE, MAX_PHOTO_SIDE))
+    output = io.BytesIO()
+    photo.save(output, format="JPEG", quality=85)
+    return output.getvalue()
+
 async def save_photo_from_base64(base64_data: str) -> str:
     """Save base64 photo to uploads folder and return the URL path"""
+    # Remove data URL prefix if present
+    if ',' in base64_data:
+        base64_data = base64_data.split(',', 1)[1]
+    
+    # Base64 lebih besar 4/3 dari data aslinya; tolak sebelum di-decode
+    if len(base64_data) > MAX_PHOTO_BYTES * 4 // 3 + 4:
+        raise HTTPException(status_code=400, detail="Ukuran foto maksimal 5 MB")
+    
     try:
-        # Remove data URL prefix if present
-        if ',' in base64_data:
-            base64_data = base64_data.split(',')[1]
-        
-        # Decode base64
-        photo_bytes = base64.b64decode(base64_data)
-        
-        # Generate unique filename
-        filename = f"{uuid.uuid4()}.jpg"
-        filepath = UPLOADS_DIR / filename
-        
-        # Save file
-        async with aiofiles.open(filepath, 'wb') as f:
+        photo_bytes = await run_in_threadpool(normalize_photo, base64.b64decode(base64_data))
+    except (binascii.Error, ValueError, OSError, SyntaxError, Image.DecompressionBombError) as e:
+        logger.warning(f"Foto ditolak: {e}")
+        raise HTTPException(status_code=400, detail="Foto harus berupa gambar JPEG, PNG, atau WebP yang valid")
+    
+    filename = f"{uuid.uuid4()}.jpg"
+    try:
+        async with aiofiles.open(UPLOADS_DIR / filename, 'wb') as f:
             await f.write(photo_bytes)
-        
-        # Return URL path with /api prefix for Kubernetes routing
-        return f"/api/uploads/{filename}"
-    except Exception as e:
+    except OSError as e:
         logger.error(f"Error saving photo: {e}")
-        raise HTTPException(status_code=400, detail="Gagal menyimpan foto")
+        raise HTTPException(status_code=500, detail="Gagal menyimpan foto")
+    
+    # Return URL path with /api prefix for Kubernetes routing
+    return f"/api/uploads/{filename}"
 
 @api_router.post("/transactions", response_model=TransactionResponse)
 async def create_transaction(
@@ -685,8 +733,13 @@ async def get_user_stats(current_user: dict = Depends(get_current_user)):
 # ==================== SEED DATA ====================
 
 @api_router.post("/seed/articles")
-async def seed_articles():
-    """Seed artikel edukasi (run once)"""
+async def seed_articles(x_seed_token: Optional[str] = Header(default=None)):
+    """Seed artikel edukasi (run once). Butuh header X-Seed-Token yang cocok dengan SEED_TOKEN"""
+    if not SEED_TOKEN:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not secrets.compare_digest((x_seed_token or "").encode(), SEED_TOKEN.encode()):
+        raise HTTPException(status_code=403, detail="Akses ditolak")
+    
     # Check if already seeded
     count = await db.articles.count_documents({})
     if count > 0:

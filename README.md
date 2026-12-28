@@ -118,6 +118,8 @@ Buat file `backend/.env`:
 ```env
 MONGO_URL=your_mongodb_connection_string
 DB_NAME=gowaste
+# Opsional: mengaktifkan POST /api/seed/articles (kirim header X-Seed-Token)
+# SEED_TOKEN=isi_token_acak
 ```
 
 Jalankan server:
